@@ -1,9 +1,17 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Matrix operations optimized for ternary values ({-1, 0, +1}).
 //!
 //! Uses compact storage: 2 bits per trit. Supports matrix multiplication,
 //! transpose, determinant, inverse over GF(3), trace, and eigenvalue estimation.
+//! [`BitPlanes`] is a second layout, two bit planes, for fast products.
+
+mod bitplanes;
+#[allow(unsafe_code)]
+mod simd;
+
+pub use bitplanes::{BitPlanes, BitPlanesError};
+pub use simd::Kernel;
 
 /// A trit value.
 pub type Trit = i8;
@@ -22,6 +30,7 @@ fn trit_to_bits(t: Trit) -> u8 {
     }
 }
 
+#[inline]
 fn bits_to_trit(b: u8) -> Trit {
     match b & 0b11 {
         0b00 => NEG,
@@ -92,6 +101,7 @@ impl TernaryMatrix {
     }
 
     /// Get element at (r, c).
+    #[inline]
     pub fn get(&self, r: usize, c: usize) -> Trit {
         let idx = r * self.cols + c;
         let byte_idx = idx / 4;
@@ -126,21 +136,14 @@ impl TernaryMatrix {
         result
     }
 
-    /// Matrix multiplication. Returns None if dimensions don't match.
+    /// Matrix multiplication, each entry clamped to `{-1, 0, +1}`.
+    /// Returns None if dimensions don't match.
     pub fn multiply(&self, other: &TernaryMatrix) -> Option<TernaryMatrix> {
-        if self.cols != other.rows {
-            return None;
-        }
+        let full = BitPlanes::from(self).multiply_full(&BitPlanes::from(other))?;
         let mut result = TernaryMatrix::zeros(self.rows, other.cols);
         for r in 0..self.rows {
             for c in 0..other.cols {
-                let mut sum: i32 = 0;
-                for k in 0..self.cols {
-                    sum += self.get(r, k) as i32 * other.get(k, c) as i32;
-                }
-                // Clamp to ternary range for ternary multiplication result
-                // Actually, keep full value for utility — but offer ternary_clamp
-                result.set(r, c, sum.clamp(-1, 1) as Trit);
+                result.set(r, c, full[r * other.cols + c].clamp(-1, 1) as Trit);
             }
         }
         Some(result)
@@ -148,20 +151,13 @@ impl TernaryMatrix {
 
     /// Matrix multiplication returning full integer values (not clamped to ternary).
     pub fn multiply_full(&self, other: &TernaryMatrix) -> Option<Vec<Vec<i32>>> {
-        if self.cols != other.rows {
-            return None;
-        }
-        let mut result = vec![vec![0i32; other.cols]; self.rows];
-        for (r, row) in result.iter_mut().enumerate() {
-            for (c, out) in row.iter_mut().enumerate() {
-                let mut sum: i32 = 0;
-                for k in 0..self.cols {
-                    sum += self.get(r, k) as i32 * other.get(k, c) as i32;
-                }
-                *out = sum;
-            }
-        }
-        Some(result)
+        let full = BitPlanes::from(self).multiply_full(&BitPlanes::from(other))?;
+        let n = other.cols;
+        Some(
+            (0..self.rows)
+                .map(|r| full[r * n..(r + 1) * n].to_vec())
+                .collect(),
+        )
     }
 
     /// Compute the trace (sum of diagonal).
@@ -170,50 +166,69 @@ impl TernaryMatrix {
         (0..n).map(|i| self.get(i, i) as i32).sum()
     }
 
-    /// Compute determinant recursively. Works for small matrices.
+    /// Determinant. Returns 0 for a non-square matrix and 1 for a 0x0 one.
+    ///
+    /// Uses [`determinant_checked`](Self::determinant_checked), O(n^3).
+    ///
+    /// # Panics
+    /// If the determinant does not fit in `i32`, or the elimination overflows
+    /// `i128`. A wrong number is never returned. Versions up to 0.1.0 wrapped
+    /// on overflow in release builds, but their O(n!) recursion could not
+    /// finish on a matrix large enough for that. Call `determinant_checked` to
+    /// avoid the panic.
     pub fn determinant(&self) -> i32 {
-        if self.rows != self.cols {
+        if !self.is_square() {
             return 0;
         }
-        let n = self.rows;
-        match n {
-            0 => 1,
-            1 => self.get(0, 0) as i32,
-            2 => {
-                self.get(0, 0) as i32 * self.get(1, 1) as i32
-                    - self.get(0, 1) as i32 * self.get(1, 0) as i32
-            }
-            _ => {
-                let mut det = 0i32;
-                for j in 0..n {
-                    let sub = self.submatrix(0, j);
-                    let sign = if j % 2 == 0 { 1 } else { -1 };
-                    det += sign * self.get(0, j) as i32 * sub.determinant();
-                }
-                det
-            }
-        }
+        self.determinant_checked()
+            .and_then(|d| i32::try_from(d).ok())
+            .expect("determinant does not fit in i32; use determinant_checked")
     }
 
-    /// Get submatrix with given row and column removed.
-    fn submatrix(&self, skip_row: usize, skip_col: usize) -> TernaryMatrix {
-        let mut result = TernaryMatrix::zeros(self.rows - 1, self.cols - 1);
-        let mut rr = 0;
-        for r in 0..self.rows {
-            if r == skip_row {
-                continue;
-            }
-            let mut cc = 0;
-            for c in 0..self.cols {
-                if c == skip_col {
-                    continue;
-                }
-                result.set(rr, cc, self.get(r, c));
-                cc += 1;
-            }
-            rr += 1;
+    /// Exact determinant by fraction-free (Bareiss) elimination in `i128`.
+    ///
+    /// Returns `None` for a non-square matrix, or if an intermediate value
+    /// overflows `i128`. Every intermediate value is a minor or a difference of
+    /// products of two minors, so Hadamard's bound shows that sizes up to
+    /// 27x27 always return `Some`. Larger ones often do when sparse. `None`
+    /// does not prove that the determinant itself is too big.
+    pub fn determinant_checked(&self) -> Option<i128> {
+        if !self.is_square() {
+            return None;
         }
-        result
+        let n = self.rows;
+        if n == 0 {
+            return Some(1);
+        }
+        let mut a: Vec<Vec<i128>> = (0..n)
+            .map(|r| (0..n).map(|c| i128::from(self.get(r, c))).collect())
+            .collect();
+        let mut sign = 1;
+        let mut previous = 1;
+        for k in 0..n - 1 {
+            if a[k][k] == 0 {
+                match (k + 1..n).find(|&r| a[r][k] != 0) {
+                    Some(r) => a.swap(k, r),
+                    None => return Some(0),
+                }
+                sign = -sign;
+            }
+            let (top, below) = a.split_at_mut(k + 1);
+            let pivot_row = &top[k];
+            let pivot = pivot_row[k];
+            for row in below {
+                let factor = row[k];
+                for (cell, &p) in row[k + 1..].iter_mut().zip(&pivot_row[k + 1..]) {
+                    let cross = cell
+                        .checked_mul(pivot)?
+                        .checked_sub(factor.checked_mul(p)?)?;
+                    // Bareiss: this division is always exact.
+                    *cell = cross / previous;
+                }
+            }
+            previous = pivot;
+        }
+        a[n - 1][n - 1].checked_mul(sign)
     }
 
     /// Check if square.
