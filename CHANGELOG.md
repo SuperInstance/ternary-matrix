@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.1] - 2026-12-25
+
+### Documentation
+
+- README: install instructions, the latest version, and a version history.
+
 ## 0.2.0
 
 ### Added

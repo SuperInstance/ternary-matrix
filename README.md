@@ -2,6 +2,30 @@
 
 Compact ternary matrix operations — 2-bit packed storage for `{-1, 0, +1}` values with multiplication, transpose, determinant, GF(3) inverse, and eigenvalue estimation.
 
+## Install
+
+```sh
+cargo add ternary-matrix
+```
+
+or in Cargo.toml:
+
+```toml
+[dependencies]
+ternary-matrix = "0.2.1"
+```
+
+Latest release: **0.2.1** — [docs.rs](https://docs.rs/ternary-matrix) · [source](https://github.com/SuperInstance/ternary-matrix) · [CHANGELOG](CHANGELOG.md)
+
+## Version history
+
+| Version | Released | What changed |
+|---|---|---|
+| 0.2.1 | 2026-12-25 | Released 2026-12-25. |
+| 0.2.0 | 2026-12-25 | `BitPlanes`: two-bit-plane layout with `multiply_full`, `mul_vec`, `transpose`, `count_nonzero` and `frobenius_inner`. `Kernel`: portable, A |
+| 0.1.0 | 2026-06-11 | First version. |
+
+
 ## Why This Exists
 
 Ternary matrices arise in quantized neural networks, ternary logic circuits, coding theory, and combinatorics. A naive matrix storing each value as a byte wastes 75% of memory on a three-valued alphabet. This crate packs 4 trits per byte (2 bits each), cutting memory usage by 4× while providing a full suite of linear algebra operations including matrix arithmetic over GF(3).
