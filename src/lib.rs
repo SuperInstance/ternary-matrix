@@ -200,10 +200,14 @@ impl TernaryMatrix {
         let mut result = TernaryMatrix::zeros(self.rows - 1, self.cols - 1);
         let mut rr = 0;
         for r in 0..self.rows {
-            if r == skip_row { continue; }
+            if r == skip_row {
+                continue;
+            }
             let mut cc = 0;
             for c in 0..self.cols {
-                if c == skip_col { continue; }
+                if c == skip_col {
+                    continue;
+                }
                 result.set(rr, cc, self.get(r, c));
                 cc += 1;
             }
@@ -353,7 +357,9 @@ impl TernaryMatrix {
         // Start with uniform vector
         let mut v = vec![1.0f64; n];
         let norm = (n as f64).sqrt();
-        for x in &mut v { *x /= norm; }
+        for x in &mut v {
+            *x /= norm;
+        }
 
         for _ in 0..iterations {
             let mut w = vec![0.0f64; n];
@@ -364,7 +370,9 @@ impl TernaryMatrix {
             }
             let norm_w: f64 = w.iter().map(|x| x * x).sum::<f64>().sqrt();
             if norm_w > 1e-12 {
-                for x in &mut w { *x /= norm_w; }
+                for x in &mut w {
+                    *x /= norm_w;
+                }
             }
             v = w;
         }
@@ -553,7 +561,7 @@ mod tests {
         assert_eq!(c.get(0, 0), POS); // 1+0 = 1
         assert_eq!(c.get(0, 1), POS); // 0+1 = 1
         assert_eq!(c.get(1, 0), POS); // 0+1 = 1
-        // -1+0 = -1
+                                      // -1+0 = -1
         assert_eq!(c.get(1, 1), NEG);
     }
 
@@ -608,7 +616,11 @@ mod tests {
     fn test_dominant_eigenvalue() {
         let m = TernaryMatrix::identity(2);
         let (lambda, v) = m.dominant_eigenvalue(100);
-        assert!((lambda - 1.0).abs() < 0.1, "eigenvalue should be ~1.0, got {}", lambda);
+        assert!(
+            (lambda - 1.0).abs() < 0.1,
+            "eigenvalue should be ~1.0, got {}",
+            lambda
+        );
         assert_eq!(v.len(), 2);
     }
 
