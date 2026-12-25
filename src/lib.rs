@@ -1,9 +1,17 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Matrix operations optimized for ternary values ({-1, 0, +1}).
 //!
 //! Uses compact storage: 2 bits per trit. Supports matrix multiplication,
 //! transpose, determinant, inverse over GF(3), trace, and eigenvalue estimation.
+//! [`BitPlanes`] is a second layout, two bit planes, for fast products.
+
+mod bitplanes;
+#[allow(unsafe_code)]
+mod simd;
+
+pub use bitplanes::{BitPlanes, BitPlanesError};
+pub use simd::Kernel;
 
 /// A trit value.
 pub type Trit = i8;
@@ -22,6 +30,7 @@ fn trit_to_bits(t: Trit) -> u8 {
     }
 }
 
+#[inline]
 fn bits_to_trit(b: u8) -> Trit {
     match b & 0b11 {
         0b00 => NEG,
@@ -45,7 +54,7 @@ impl TernaryMatrix {
     /// Create a zero matrix of given dimensions.
     pub fn zeros(rows: usize, cols: usize) -> Self {
         let total = rows * cols;
-        let bytes = (total + 3) / 4;
+        let bytes = total.div_ceil(4);
         // Initialize with all zeros (trit 0 = bits 01)
         let mut data = vec![0u8; bytes];
         for i in 0..total {
@@ -92,6 +101,7 @@ impl TernaryMatrix {
     }
 
     /// Get element at (r, c).
+    #[inline]
     pub fn get(&self, r: usize, c: usize) -> Trit {
         let idx = r * self.cols + c;
         let byte_idx = idx / 4;
@@ -126,21 +136,14 @@ impl TernaryMatrix {
         result
     }
 
-    /// Matrix multiplication. Returns None if dimensions don't match.
+    /// Matrix multiplication, each entry clamped to `{-1, 0, +1}`.
+    /// Returns None if dimensions don't match.
     pub fn multiply(&self, other: &TernaryMatrix) -> Option<TernaryMatrix> {
-        if self.cols != other.rows {
-            return None;
-        }
+        let full = BitPlanes::from(self).multiply_full(&BitPlanes::from(other))?;
         let mut result = TernaryMatrix::zeros(self.rows, other.cols);
         for r in 0..self.rows {
             for c in 0..other.cols {
-                let mut sum: i32 = 0;
-                for k in 0..self.cols {
-                    sum += self.get(r, k) as i32 * other.get(k, c) as i32;
-                }
-                // Clamp to ternary range for ternary multiplication result
-                // Actually, keep full value for utility — but offer ternary_clamp
-                result.set(r, c, sum.clamp(-1, 1) as Trit);
+                result.set(r, c, full[r * other.cols + c].clamp(-1, 1) as Trit);
             }
         }
         Some(result)
@@ -148,20 +151,13 @@ impl TernaryMatrix {
 
     /// Matrix multiplication returning full integer values (not clamped to ternary).
     pub fn multiply_full(&self, other: &TernaryMatrix) -> Option<Vec<Vec<i32>>> {
-        if self.cols != other.rows {
-            return None;
-        }
-        let mut result = vec![vec![0i32; other.cols]; self.rows];
-        for r in 0..self.rows {
-            for c in 0..other.cols {
-                let mut sum: i32 = 0;
-                for k in 0..self.cols {
-                    sum += self.get(r, k) as i32 * other.get(k, c) as i32;
-                }
-                result[r][c] = sum;
-            }
-        }
-        Some(result)
+        let full = BitPlanes::from(self).multiply_full(&BitPlanes::from(other))?;
+        let n = other.cols;
+        Some(
+            (0..self.rows)
+                .map(|r| full[r * n..(r + 1) * n].to_vec())
+                .collect(),
+        )
     }
 
     /// Compute the trace (sum of diagonal).
@@ -170,46 +166,69 @@ impl TernaryMatrix {
         (0..n).map(|i| self.get(i, i) as i32).sum()
     }
 
-    /// Compute determinant recursively. Works for small matrices.
+    /// Determinant. Returns 0 for a non-square matrix and 1 for a 0x0 one.
+    ///
+    /// Uses [`determinant_checked`](Self::determinant_checked), O(n^3).
+    ///
+    /// # Panics
+    /// If the determinant does not fit in `i32`, or the elimination overflows
+    /// `i128`. A wrong number is never returned. Versions up to 0.1.0 wrapped
+    /// on overflow in release builds, but their O(n!) recursion could not
+    /// finish on a matrix large enough for that. Call `determinant_checked` to
+    /// avoid the panic.
     pub fn determinant(&self) -> i32 {
-        if self.rows != self.cols {
+        if !self.is_square() {
             return 0;
         }
-        let n = self.rows;
-        match n {
-            0 => 1,
-            1 => self.get(0, 0) as i32,
-            2 => {
-                self.get(0, 0) as i32 * self.get(1, 1) as i32
-                    - self.get(0, 1) as i32 * self.get(1, 0) as i32
-            }
-            _ => {
-                let mut det = 0i32;
-                for j in 0..n {
-                    let sub = self.submatrix(0, j);
-                    let sign = if j % 2 == 0 { 1 } else { -1 };
-                    det += sign * self.get(0, j) as i32 * sub.determinant();
-                }
-                det
-            }
-        }
+        self.determinant_checked()
+            .and_then(|d| i32::try_from(d).ok())
+            .expect("determinant does not fit in i32; use determinant_checked")
     }
 
-    /// Get submatrix with given row and column removed.
-    fn submatrix(&self, skip_row: usize, skip_col: usize) -> TernaryMatrix {
-        let mut result = TernaryMatrix::zeros(self.rows - 1, self.cols - 1);
-        let mut rr = 0;
-        for r in 0..self.rows {
-            if r == skip_row { continue; }
-            let mut cc = 0;
-            for c in 0..self.cols {
-                if c == skip_col { continue; }
-                result.set(rr, cc, self.get(r, c));
-                cc += 1;
-            }
-            rr += 1;
+    /// Exact determinant by fraction-free (Bareiss) elimination in `i128`.
+    ///
+    /// Returns `None` for a non-square matrix, or if an intermediate value
+    /// overflows `i128`. Every intermediate value is a minor or a difference of
+    /// products of two minors, so Hadamard's bound shows that sizes up to
+    /// 27x27 always return `Some`. Larger ones often do when sparse. `None`
+    /// does not prove that the determinant itself is too big.
+    pub fn determinant_checked(&self) -> Option<i128> {
+        if !self.is_square() {
+            return None;
         }
-        result
+        let n = self.rows;
+        if n == 0 {
+            return Some(1);
+        }
+        let mut a: Vec<Vec<i128>> = (0..n)
+            .map(|r| (0..n).map(|c| i128::from(self.get(r, c))).collect())
+            .collect();
+        let mut sign = 1;
+        let mut previous = 1;
+        for k in 0..n - 1 {
+            if a[k][k] == 0 {
+                match (k + 1..n).find(|&r| a[r][k] != 0) {
+                    Some(r) => a.swap(k, r),
+                    None => return Some(0),
+                }
+                sign = -sign;
+            }
+            let (top, below) = a.split_at_mut(k + 1);
+            let pivot_row = &top[k];
+            let pivot = pivot_row[k];
+            for row in below {
+                let factor = row[k];
+                for (cell, &p) in row[k + 1..].iter_mut().zip(&pivot_row[k + 1..]) {
+                    let cross = cell
+                        .checked_mul(pivot)?
+                        .checked_sub(factor.checked_mul(p)?)?;
+                    // Bareiss: this division is always exact.
+                    *cell = cross / previous;
+                }
+            }
+            previous = pivot;
+        }
+        a[n - 1][n - 1].checked_mul(sign)
     }
 
     /// Check if square.
@@ -296,38 +315,32 @@ impl TernaryMatrix {
         let n = self.rows;
         // Augmented matrix [A | I]
         let mut aug = vec![vec![0i32; 2 * n]; n];
-        for r in 0..n {
-            for c in 0..n {
-                aug[r][c] = trit_to_gf3(self.get(r, c));
-                aug[r][c + n] = if r == c { 1 } else { 0 };
+        for (r, row) in aug.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().take(n).enumerate() {
+                *cell = trit_to_gf3(self.get(r, c));
             }
+            row[r + n] = 1;
         }
 
         // Gauss-Jordan elimination over GF(3)
         for col in 0..n {
             // Find pivot
-            let mut pivot_row = None;
-            for r in col..n {
-                if aug[r][col] != 0 {
-                    pivot_row = Some(r);
-                    break;
-                }
-            }
-            let pivot_row = pivot_row?;
+            let pivot_row = (col..n).find(|&r| aug[r][col] != 0)?;
             // Swap rows
             aug.swap(col, pivot_row);
             // Scale pivot row so pivot = 1
             let pivot_val = aug[col][col];
             let inv = gf3_inverse(pivot_val)?;
-            for j in 0..2 * n {
-                aug[col][j] = (aug[col][j] * inv) % 3;
+            for cell in &mut aug[col] {
+                *cell = (*cell * inv) % 3;
             }
+            let pivot = aug[col].clone();
             // Eliminate column
-            for r in 0..n {
-                if r != col && aug[r][col] != 0 {
-                    let factor = aug[r][col];
-                    for j in 0..2 * n {
-                        aug[r][j] = (aug[r][j] - factor * aug[col][j] + 9) % 3;
+            for (r, row) in aug.iter_mut().enumerate() {
+                if r != col && row[col] != 0 {
+                    let factor = row[col];
+                    for (cell, &p) in row.iter_mut().zip(&pivot) {
+                        *cell = (*cell - factor * p + 9) % 3;
                     }
                 }
             }
@@ -335,16 +348,36 @@ impl TernaryMatrix {
 
         // Extract inverse
         let mut result = TernaryMatrix::zeros(n, n);
-        for r in 0..n {
-            for c in 0..n {
-                result.set(r, c, gf3_to_trit(aug[r][c + n]));
+        for (r, row) in aug.iter().enumerate() {
+            for (c, &v) in row[n..].iter().enumerate() {
+                result.set(r, c, gf3_to_trit(v));
             }
         }
         Some(result)
     }
 
-    /// Estimate eigenvalues using power iteration (dominant eigenvalue only).
+    /// Estimate the dominant eigenvalue by power iteration.
     /// Returns (eigenvalue, eigenvector) as f64 values.
+    ///
+    /// Uses the leading `min(rows, cols)` square block. Starts from the uniform
+    /// vector, runs `iterations` steps, and returns the Rayleigh quotient of the
+    /// final vector. It does not check convergence: the result is only an
+    /// estimate, and `M v - lambda v` should be checked if it matters.
+    ///
+    /// It converges to the eigenvalue of largest absolute value, of either
+    /// sign, when there is exactly one such value and the uniform vector has a
+    /// component along its eigenvector. Otherwise:
+    ///
+    /// * **The start vector misses it.** `[[1,-1],[-1,1]]` has eigenvalues 2
+    ///   and 0; the result is 0.
+    /// * **Equal size, opposite sign.** `[[1,0],[0,-1]]` flips forever and
+    ///   gives 0, which is not an eigenvalue. (`[[0,1],[1,0]]` gives 1 only
+    ///   because the start vector is already an eigenvector.)
+    /// * **Complex pair.** `[[0,-1],[1,0]]` rotates forever and gives 0.
+    /// * **Nilpotent.** The vector becomes zero; the result is 0 with a zero
+    ///   vector, which is not an eigenvector.
+    /// * **Repeated value without enough eigenvectors.** `[[1,1],[0,1]]`
+    ///   converges only as `1/iterations`.
     pub fn dominant_eigenvalue(&self, iterations: usize) -> (f64, Vec<f64>) {
         let n = self.rows.min(self.cols);
         if n == 0 {
@@ -353,26 +386,30 @@ impl TernaryMatrix {
         // Start with uniform vector
         let mut v = vec![1.0f64; n];
         let norm = (n as f64).sqrt();
-        for x in &mut v { *x /= norm; }
+        for x in &mut v {
+            *x /= norm;
+        }
 
         for _ in 0..iterations {
             let mut w = vec![0.0f64; n];
-            for i in 0..n {
-                for j in 0..n {
-                    w[i] += self.get(i, j) as f64 * v[j];
+            for (i, wi) in w.iter_mut().enumerate() {
+                for (j, &vj) in v.iter().enumerate() {
+                    *wi += self.get(i, j) as f64 * vj;
                 }
             }
             let norm_w: f64 = w.iter().map(|x| x * x).sum::<f64>().sqrt();
             if norm_w > 1e-12 {
-                for x in &mut w { *x /= norm_w; }
+                for x in &mut w {
+                    *x /= norm_w;
+                }
             }
             v = w;
         }
         // Rayleigh quotient
         let mut mv = vec![0.0f64; n];
-        for i in 0..n {
-            for j in 0..n {
-                mv[i] += self.get(i, j) as f64 * v[j];
+        for (i, mi) in mv.iter_mut().enumerate() {
+            for (j, &vj) in v.iter().enumerate() {
+                *mi += self.get(i, j) as f64 * vj;
             }
         }
         let lambda: f64 = v.iter().zip(mv.iter()).map(|(a, b)| a * b).sum();
@@ -408,6 +445,11 @@ fn gf3_inverse(v: i32) -> Option<i32> {
         _ => None,
     }
 }
+
+/// Compiles and runs the code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -482,7 +524,7 @@ mod tests {
 
     #[test]
     fn test_multiply_identity() {
-        let a = TernaryMatrix::from_slice(&vec![vec![1, -1], vec![0, 1]]);
+        let a = TernaryMatrix::from_slice(&[vec![1, -1], vec![0, 1]]);
         let i = TernaryMatrix::identity(2);
         let result = a.multiply(&i).unwrap();
         assert_eq!(result.get(0, 0), POS);
@@ -500,8 +542,8 @@ mod tests {
 
     #[test]
     fn test_multiply_full() {
-        let a = TernaryMatrix::from_slice(&vec![vec![1, 1], vec![1, 1]]);
-        let b = TernaryMatrix::from_slice(&vec![vec![1, 0], vec![0, 1]]);
+        let a = TernaryMatrix::from_slice(&[vec![1, 1], vec![1, 1]]);
+        let b = TernaryMatrix::from_slice(&[vec![1, 0], vec![0, 1]]);
         let result = a.multiply_full(&b).unwrap();
         assert_eq!(result[0][0], 1);
         assert_eq!(result[0][1], 1);
@@ -509,58 +551,58 @@ mod tests {
 
     #[test]
     fn test_trace() {
-        let m = TernaryMatrix::from_slice(&vec![vec![1, 0, -1], vec![0, 1, 0], vec![-1, 0, 1]]);
+        let m = TernaryMatrix::from_slice(&[vec![1, 0, -1], vec![0, 1, 0], vec![-1, 0, 1]]);
         assert_eq!(m.trace(), 3);
     }
 
     #[test]
     fn test_determinant_2x2() {
-        let m = TernaryMatrix::from_slice(&vec![vec![1, 0], vec![0, 1]]);
+        let m = TernaryMatrix::from_slice(&[vec![1, 0], vec![0, 1]]);
         assert_eq!(m.determinant(), 1);
     }
 
     #[test]
     fn test_determinant_3x3() {
-        let m = TernaryMatrix::from_slice(&vec![vec![1, 0, 0], vec![0, 1, 0], vec![0, 0, 1]]);
+        let m = TernaryMatrix::from_slice(&[vec![1, 0, 0], vec![0, 1, 0], vec![0, 0, 1]]);
         assert_eq!(m.determinant(), 1);
     }
 
     #[test]
     fn test_determinant_singular() {
-        let m = TernaryMatrix::from_slice(&vec![vec![1, 1], vec![1, 1]]);
+        let m = TernaryMatrix::from_slice(&[vec![1, 1], vec![1, 1]]);
         assert_eq!(m.determinant(), 0);
     }
 
     #[test]
     fn test_count_nonzero() {
-        let m = TernaryMatrix::from_slice(&vec![vec![1, 0, -1], vec![0, 0, 0]]);
+        let m = TernaryMatrix::from_slice(&[vec![1, 0, -1], vec![0, 0, 0]]);
         assert_eq!(m.count_nonzero(), 2);
     }
 
     #[test]
     fn test_frobenius_inner() {
-        let a = TernaryMatrix::from_slice(&vec![vec![1, 0], vec![-1, 1]]);
-        let b = TernaryMatrix::from_slice(&vec![vec![1, 0], vec![-1, 1]]);
+        let a = TernaryMatrix::from_slice(&[vec![1, 0], vec![-1, 1]]);
+        let b = TernaryMatrix::from_slice(&[vec![1, 0], vec![-1, 1]]);
         // 1*1 + 0*0 + (-1)*(-1) + 1*1 = 3
         assert_eq!(a.frobenius_inner(&b), 3);
     }
 
     #[test]
     fn test_add() {
-        let a = TernaryMatrix::from_slice(&vec![vec![1, 0], vec![0, -1]]);
-        let b = TernaryMatrix::from_slice(&vec![vec![0, 1], vec![1, 0]]);
+        let a = TernaryMatrix::from_slice(&[vec![1, 0], vec![0, -1]]);
+        let b = TernaryMatrix::from_slice(&[vec![0, 1], vec![1, 0]]);
         let c = a.add(&b).unwrap();
         assert_eq!(c.get(0, 0), POS); // 1+0 = 1
         assert_eq!(c.get(0, 1), POS); // 0+1 = 1
         assert_eq!(c.get(1, 0), POS); // 0+1 = 1
-        // -1+0 = -1
+                                      // -1+0 = -1
         assert_eq!(c.get(1, 1), NEG);
     }
 
     #[test]
     fn test_subtract() {
-        let a = TernaryMatrix::from_slice(&vec![vec![1, 0]]);
-        let b = TernaryMatrix::from_slice(&vec![vec![0, 1]]);
+        let a = TernaryMatrix::from_slice(&[vec![1, 0]]);
+        let b = TernaryMatrix::from_slice(&[vec![0, 1]]);
         let c = a.subtract(&b).unwrap();
         assert_eq!(c.get(0, 0), POS); // 1-0 = 1
         assert_eq!(c.get(0, 1), NEG); // 0-1 = -1
@@ -568,7 +610,7 @@ mod tests {
 
     #[test]
     fn test_scale() {
-        let m = TernaryMatrix::from_slice(&vec![vec![1, 0, -1]]);
+        let m = TernaryMatrix::from_slice(&[vec![1, 0, -1]]);
         let s = m.scale(-1);
         assert_eq!(s.get(0, 0), NEG);
         assert_eq!(s.get(0, 1), ZERO);
@@ -587,14 +629,14 @@ mod tests {
 
     #[test]
     fn test_inverse_gf3_singular() {
-        let m = TernaryMatrix::from_slice(&vec![vec![1, 1], vec![1, 1]]);
+        let m = TernaryMatrix::from_slice(&[vec![1, 1], vec![1, 1]]);
         assert!(m.inverse_gf3().is_none());
     }
 
     #[test]
     fn test_inverse_gf3_roundtrip() {
         // A matrix invertible over GF(3)
-        let m = TernaryMatrix::from_slice(&vec![vec![1, 0], vec![0, 1]]);
+        let m = TernaryMatrix::from_slice(&[vec![1, 0], vec![0, 1]]);
         let inv = m.inverse_gf3().unwrap();
         let product = m.multiply(&inv).unwrap();
         // Should be identity
@@ -608,7 +650,11 @@ mod tests {
     fn test_dominant_eigenvalue() {
         let m = TernaryMatrix::identity(2);
         let (lambda, v) = m.dominant_eigenvalue(100);
-        assert!((lambda - 1.0).abs() < 0.1, "eigenvalue should be ~1.0, got {}", lambda);
+        assert!(
+            (lambda - 1.0).abs() < 0.1,
+            "eigenvalue should be ~1.0, got {}",
+            lambda
+        );
         assert_eq!(v.len(), 2);
     }
 
