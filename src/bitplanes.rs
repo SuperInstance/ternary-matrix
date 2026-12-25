@@ -75,6 +75,8 @@ impl BitPlanes {
     }
 
     /// Build from row-major planes, checking the invariants.
+    // `as_chunks` needs a constant size, and `words` is not one.
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
     pub fn from_words(
         rows: usize,
         cols: usize,

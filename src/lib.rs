@@ -356,8 +356,28 @@ impl TernaryMatrix {
         Some(result)
     }
 
-    /// Estimate eigenvalues using power iteration (dominant eigenvalue only).
+    /// Estimate the dominant eigenvalue by power iteration.
     /// Returns (eigenvalue, eigenvector) as f64 values.
+    ///
+    /// Uses the leading `min(rows, cols)` square block. Starts from the uniform
+    /// vector, runs `iterations` steps, and returns the Rayleigh quotient of the
+    /// final vector. It does not check convergence: the result is only an
+    /// estimate, and `M v - lambda v` should be checked if it matters.
+    ///
+    /// It converges to the eigenvalue of largest absolute value, of either
+    /// sign, when there is exactly one such value and the uniform vector has a
+    /// component along its eigenvector. Otherwise:
+    ///
+    /// * **The start vector misses it.** `[[1,-1],[-1,1]]` has eigenvalues 2
+    ///   and 0; the result is 0.
+    /// * **Equal size, opposite sign.** `[[1,0],[0,-1]]` flips forever and
+    ///   gives 0, which is not an eigenvalue. (`[[0,1],[1,0]]` gives 1 only
+    ///   because the start vector is already an eigenvector.)
+    /// * **Complex pair.** `[[0,-1],[1,0]]` rotates forever and gives 0.
+    /// * **Nilpotent.** The vector becomes zero; the result is 0 with a zero
+    ///   vector, which is not an eigenvector.
+    /// * **Repeated value without enough eigenvectors.** `[[1,1],[0,1]]`
+    ///   converges only as `1/iterations`.
     pub fn dominant_eigenvalue(&self, iterations: usize) -> (f64, Vec<f64>) {
         let n = self.rows.min(self.cols);
         if n == 0 {
@@ -425,6 +445,11 @@ fn gf3_inverse(v: i32) -> Option<i32> {
         _ => None,
     }
 }
+
+/// Compiles and runs the code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 // ---------------------------------------------------------------------------
 // Tests

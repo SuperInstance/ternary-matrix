@@ -149,6 +149,8 @@ unsafe fn pairs_avx2(a: Rows<'_>, b: Rows<'_>, out: &mut [i32]) {
 ///
 /// # Safety
 /// The CPU must support AVX2 and POPCNT.
+// `as_chunks` needs Rust 1.88; `chunks_exact` keeps older compilers working.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,popcnt")]
@@ -212,6 +214,8 @@ unsafe fn pairs_neon(a: Rows<'_>, b: Rows<'_>, out: &mut [i32]) {
 ///
 /// # Safety
 /// The CPU must support NEON.
+// `as_chunks` needs Rust 1.88; `chunks_exact` keeps older compilers working.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "neon")]
